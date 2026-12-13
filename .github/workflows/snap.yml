@@ -1,0 +1,7 @@
+name: snap
+on: workflow_dispatch
+jobs:
+  public-from-capture:
+    runs-on: bead-small-snapshot-ci-walk
+    steps:
+      - run: echo must-not-run
