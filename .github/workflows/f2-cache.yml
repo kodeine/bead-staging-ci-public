@@ -1,0 +1,155 @@
+name: f2-cache
+
+# F2 staging A/B of the nearby Actions cache, one job at a time.
+# cache-row: runnersbench's cache row (lockyer-labs/runnersbench e072185, MIT,
+# LICENSE-runnersbench; bench/cache.py unmodified): 1 GiB of incompressible
+# data through stock actions/cache save@v6 and restore@v6.
+# real-repo: a real project's npm install with stock actions/cache (combined
+# main/post), cold then warm under one key.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: cache-row, real-repo, iso-save, iso-restore or container
+        default: cache-row
+      key:
+        description: cache key for iso-save, iso-restore and container
+        default: f2-iso
+      label:
+        description: bead runner label
+        default: bead
+      arm:
+        description: A or B (recorded in the key and job name)
+        default: A
+      rep:
+        description: repetition number
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f2-cache
+  cancel-in-progress: false
+
+jobs:
+  cache-row:
+    if: ${{ inputs.job == 'cache-row' }}
+    name: cache-row ${{ inputs.label }} ${{ inputs.arm }} (${{ inputs.rep }})
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    env:
+      CACHE_KEY: f2-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.arm }}-${{ inputs.rep }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - name: Generate cache data
+        run: |
+          echo "CACHE_DIR=$RUNNER_TEMP/cache-bench" >> "$GITHUB_ENV"
+          python bench/cache.py generate "$RUNNER_TEMP/cache-bench"
+      - name: Cache save
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Clear cache data
+        run: python bench/cache.py saved "$CACHE_DIR"
+      - name: Cache restore
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Check restored data
+        run: |
+          python bench/cache.py restored "$CACHE_DIR" "${{ steps.restore.outputs.cache-hit }}"
+          echo "F2-CACHE-ROW $(cat "$RUNNER_TEMP/cache.json")"
+      - name: Delete the cache
+        if: ${{ always() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python bench/cache.py delete "$CACHE_KEY"
+
+  real-repo:
+    if: ${{ inputs.job == 'real-repo' }}
+    name: real-repo ${{ inputs.label }} ${{ inputs.arm }} (${{ inputs.rep }})
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: eslint/eslint
+          ref: v10.17.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: npm cache
+        id: npm
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: f2-npm-${{ inputs.arm }}-${{ inputs.rep }}-${{ hashFiles('package.json') }}
+      - name: npm install
+        run: |
+          start=$(date +%s%3N)
+          npm install --no-audit --no-fund --prefer-offline > /dev/null
+          echo "F2-REAL-REPO hit=${{ steps.npm.outputs.cache-hit }} install_ms=$(( $(date +%s%3N) - start ))"
+
+  iso:
+    if: ${{ inputs.job == 'iso-save' || inputs.job == 'iso-restore' }}
+    name: ${{ inputs.job }} ${{ inputs.label }} ${{ inputs.arm }} (${{ inputs.rep }})
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 20
+    steps:
+      - name: Payload
+        if: ${{ inputs.job == 'iso-save' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/iso"
+          head -c 4194304 /dev/urandom > "$RUNNER_TEMP/iso/payload.bin"
+          echo "F2-ISO saved repo=${{ github.repository }} sha=$(sha256sum "$RUNNER_TEMP/iso/payload.bin" | cut -c1-16)"
+      - name: Cache save
+        if: ${{ inputs.job == 'iso-save' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/iso
+          key: ${{ inputs.key }}
+      - name: Cache restore
+        id: restore
+        if: ${{ inputs.job == 'iso-restore' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/iso
+          key: ${{ inputs.key }}
+      - name: Report
+        if: ${{ inputs.job == 'iso-restore' }}
+        run: |
+          if [ -f "$RUNNER_TEMP/iso/payload.bin" ]; then s=$(sha256sum "$RUNNER_TEMP/iso/payload.bin" | cut -c1-16); else s=none; fi
+          echo "F2-ISO restored repo=${{ github.repository }} hit=${{ steps.restore.outputs.cache-hit }} sha=$s"
+
+  container:
+    if: ${{ inputs.job == 'container' }}
+    name: container ${{ inputs.label }} ${{ inputs.arm }} (${{ inputs.rep }})
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 20
+    container: node:22-bookworm
+    steps:
+      - name: Payload
+        run: mkdir -p /tmp/ctr && head -c 1048576 /dev/urandom > /tmp/ctr/p.bin
+      - name: Cache save
+        uses: actions/cache/save@v6
+        with:
+          path: /tmp/ctr
+          key: ${{ inputs.key }}-${{ github.run_id }}
+      - name: Clear
+        run: rm -rf /tmp/ctr
+      - name: Cache restore
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/ctr
+          key: ${{ inputs.key }}-${{ github.run_id }}
+      - name: Report
+        run: echo "F2-CONTAINER hit=${{ steps.restore.outputs.cache-hit }} results_url_set=${ACTIONS_RESULTS_URL:+yes} node_options=${NODE_OPTIONS:-empty}"
